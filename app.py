@@ -7,12 +7,14 @@ import logging
 import math
 import os
 import re
+import shutil
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import folium
@@ -68,15 +70,25 @@ def get_config_value(name: str) -> Optional[str]:
         return None
 
 
+# Název modelu je na jednom místě. Lze ho přepsat proměnnou prostředí / secretem GEMINI_MODEL.
+# DŮLEŽITÉ: ověřte, že tento název opravdu existuje v Google AI Studiu.
+MODEL_NAME = get_config_value("GEMINI_MODEL") or "gemini-3.8-flash"
+
+# Timeout jednoho volání Gemini API v milisekundách (bez něj může volání viset velmi dlouho).
+GEMINI_TIMEOUT_MS = 90_000
+
 api_key = get_config_value("GEMINI_API_KEY")
 if not api_key:
     st.error("Chybí GEMINI_API_KEY (proměnná prostředí nebo .streamlit/secrets.toml).")
     client = None
 else:
     try:
-        # Inicializace klienta se správným předáním API klíče
-        client = genai.Client(api_key=api_key)
-        
+        # Inicializace klienta s explicitním timeoutem
+        client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=GEMINI_TIMEOUT_MS),
+        )
+
     except Exception as e:
         logger_init = logging.getLogger("Fytopom")
         logger_init.error(f"Chyba při inicializaci Gemini API klienta: {e}")
@@ -102,28 +114,21 @@ else:
         supabase = None
 
 # =====================================================================
-# --- 0. SYSTÉMOVÉ NASTAVENÍ LOGOVÁNÍ A GLOBÁLNÍ KONSTRUKTY ---
+# --- 0. GLOBÁLNÍ KONSTANTY ---
 # =====================================================================
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    handlers=[logging.StreamHandler(sys.stdout)]
-)
-logger = logging.getLogger("Fytopom")
 
 ALLOWED_COLUMNS = {"typ_analyzy", "nazev_zaznamu", "registrovano_dne", "datum_vysadby"}
 MAX_FILE_SIZE_MB = 30
 MAX_PIXELS_NON_JPEG = 60_000_000
-MAX_IMAGE_PIXELS = 25_000_000
-
-Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+# (Dříve zde bylo Image.MAX_IMAGE_PIXELS = 25_000_000, což přepisovalo vyšší limit nahoře
+#  a způsobovalo chyby u velkých fotek z mobilu. Limit 200 Mpx zůstává nastaven výše.)
 
 
 # =====================================================================
 # --- SCHEMA DEFINICE PRO GEMINI API (RESPONSE SCHEMAS) ---
 # =====================================================================
 
+# Původní schémata (zachována pro kompatibilitu, výsledný JSON má stále tento tvar)
 POMOLOGY_RESPONSE_SCHEMA = types.Schema(
     type=types.Type.OBJECT,
     properties={
@@ -187,7 +192,6 @@ PATHOLOGY_RESPONSE_SCHEMA = types.Schema(
     required=["souhrne_vyhodnoceni", "choroby"]
 )
 
-
 # =====================================================================
 # --- 1. BEZPEČNOSTNÍ MODUL A DISTRIBUOVANÝ RATE LIMITING ---
 # =====================================================================
@@ -203,7 +207,7 @@ class GlobalRateLimiter:
 
     def is_allowed(self, key: str, max_requests: int = 3, window_seconds: int = 60) -> bool:
         now = time.time()
-        
+
         # 1. Distribuované ověření v Supabase (pro více instancí a přežití restartů)
         if supabase:
             try:
@@ -213,7 +217,7 @@ class GlobalRateLimiter:
                     .eq("key", key) \
                     .gte("created_at", window_start) \
                     .execute()
-                
+
                 count = res.count if res.count is not None else len(res.data or [])
                 if count >= max_requests:
                     return False
@@ -235,7 +239,7 @@ class GlobalRateLimiter:
                     self._store[k] = valid_t
                 else:
                     expired_keys.append(k)
-            
+
             for k in expired_keys:
                 del self._store[k]
 
@@ -266,6 +270,7 @@ class SecurityManager:
             return ""
         cleaned = SecurityManager.sanitize_input(val)
         return cleaned[:max_len]
+
     @staticmethod
     def sanitize_input(val: Any) -> str:
         """Bezpečně převede a ošetří řetězec proti XSS a HTML injection útokům."""
@@ -332,7 +337,7 @@ def get_client_ip() -> str:
                     return ip_candidate
     except Exception as e:
         logger.debug(f"Nepodařilo se načíst IP z kontextu: {e}")
-    
+
     if "anonymous_session_id" not in st.session_state:
         st.session_state["anonymous_session_id"] = f"anon_session_{uuid.uuid4().hex[:12]}"
     return st.session_state["anonymous_session_id"]
@@ -348,7 +353,7 @@ def check_rate_limit(akce: str, max_pozadavku: int = 3, okno_sekund: int = 60) -
 
     limiter = get_global_rate_limiter()
     allowed = limiter.is_allowed(klic, max_requests=max_pozadavku, window_seconds=okno_sekund)
-    
+
     if not allowed:
         logger.warning(f"Bezpečnostní zásah: Rate limit překročen pro klíč {klic} u akce '{akce}'")
     return allowed
@@ -369,31 +374,45 @@ class DatabaseEngine:
 
     def get_user_client(self) -> Optional[Client]:
         """
-        Vytvoří a vrátí klienta Supabase a správně nastaví JWT token pro aktuální relaci.
+        Vrátí klienta Supabase s nastaveným JWT tokenem pro aktuální relaci.
+        Klient se vytváří jen jednou pro daný token (dříve se vytvářel při každém dotazu).
         """
         if not SUPABASE_URL or not SUPABASE_KEY:
             return None
-    
-        client = create_client(SUPABASE_URL, SUPABASE_KEY)
+
         token = st.session_state.get("access_token")
-    
+        cached = st.session_state.get("_db_client_cache")
+        if cached and cached[0] == token:
+            return cached[1]
+
+        client_db = create_client(SUPABASE_URL, SUPABASE_KEY)
         if token:
             try:
-                client.postgrest.auth(token)
+                client_db.postgrest.auth(token)
             except Exception as e:
                 logger.warning(f"Chyba při nastavování autorizace klienta Supabase: {e}")
-        return client
-    
+        st.session_state["_db_client_cache"] = (token, client_db)
+        return client_db
+
     def get_authenticated_user_id(self) -> Optional[str]:
-        """Ověří identitu uživatele přímo z platného JWT tokenu přes Supabase Auth API."""
+        """Ověří identitu uživatele z platného JWT tokenu přes Supabase Auth API (výsledek se pro daný token cacheuje v relaci)."""
         token = st.session_state.get("access_token")
-        client = self.get_user_client()
-        if not token or not client:
+        if not token:
+            return None
+
+        cached = st.session_state.get("_uid_cache")
+        if cached and cached[0] == token:
+            return cached[1]
+
+        client_db = self.get_user_client()
+        if not client_db:
             return None
         try:
-            user_response = client.auth.get_user(token)
+            user_response = client_db.auth.get_user(token)
             if user_response and user_response.user:
-                return str(user_response.user.id)
+                uid = str(user_response.user.id)
+                st.session_state["_uid_cache"] = (token, uid)
+                return uid
         except Exception as e:
             logger.error(f"Chyba při verifikaci JWT tokenu v Supabase: {e}")
         return None
@@ -401,9 +420,9 @@ class DatabaseEngine:
     def save_tree(self, nazev: str, odruda: str, lat: float, lon: float, poznamka: str, datum: str) -> bool:
         """Uloží nový strom do uživatelského deníku s backendovým ověřením JWT tokenu."""
         auth_user_id = self.get_authenticated_user_id()
-        client = self.get_user_client()
-        
-        if not client or not auth_user_id:
+        client_db = self.get_user_client()
+
+        if not client_db or not auth_user_id:
             logger.error("Neautorizovaný pokus o uložení stromu.")
             return False
 
@@ -417,7 +436,7 @@ class DatabaseEngine:
                 "poznamka": SecurityManager.sanitize_input(poznamka),
                 "datum_vysadby": SecurityManager.sanitize_input(datum)
             }
-            client.table("stromy_uzivatele").insert(payload).execute()
+            client_db.table("stromy_uzivatele").insert(payload).execute()
             return True
         except Exception as e:
             logger.error(f"Chyba při ukládání stromu do Supabase: {e}")
@@ -426,13 +445,13 @@ class DatabaseEngine:
     def load_trees(self) -> List[Tuple]:
         """Načte seznam stromů ověřeného uživatele ze Supabase podle JWT tokenu."""
         auth_user_id = self.get_authenticated_user_id()
-        client = self.get_user_client()
-        
-        if not client or not auth_user_id:
+        client_db = self.get_user_client()
+
+        if not client_db or not auth_user_id:
             return []
 
         try:
-            res = client.table("stromy_uzivatele").select("*").eq("user_id", auth_user_id).order("id", desc=True).execute()
+            res = client_db.table("stromy_uzivatele").select("*").eq("user_id", auth_user_id).order("id", desc=True).execute()
             rows = res.data or []
             return [
                 (r.get("id"), r.get("nazev"), r.get("odruda"), r.get("lat"), r.get("lon"), r.get("poznamka"), r.get("datum_vysadby"))
@@ -445,9 +464,9 @@ class DatabaseEngine:
     def save_analysis(self, typ_analyzy: str, datum: str, nazev_zaznamu: str, zaznam_json: str) -> bool:
         """Uloží výsledek analýzy do archivu Supabase s backendovým ověřením JWT tokenu."""
         auth_user_id = self.get_authenticated_user_id()
-        client = self.get_user_client()
-        
-        if not client or not auth_user_id:
+        client_db = self.get_user_client()
+
+        if not client_db or not auth_user_id:
             logger.error("Neautorizovaný pokus o uložení analýzy.")
             return False
 
@@ -459,7 +478,7 @@ class DatabaseEngine:
                 "nazev_zaznamu": SecurityManager.sanitize_input(nazev_zaznamu),
                 "zaznam_json": zaznam_json
             }
-            client.table("archiv_analyz").insert(payload).execute()
+            client_db.table("archiv_analyz").insert(payload).execute()
             return True
         except Exception as e:
             logger.error(f"Chyba při ukládání analýzy do Supabase: {e}")
@@ -468,14 +487,14 @@ class DatabaseEngine:
     def load_analyses(self, typ_analyzy: str) -> List[Tuple]:
         """Načte analýzy ověřeného uživatele ze Supabase podle JWT tokenu."""
         auth_user_id = self.get_authenticated_user_id()
-        client = self.get_user_client()
-        
-        if not client or not auth_user_id:
+        client_db = self.get_user_client()
+
+        if not client_db or not auth_user_id:
             return []
 
         try:
             safe_typ = SecurityManager.sanitize_input(typ_analyzy)
-            res = client.table("archiv_analyz").select("*").eq("user_id", auth_user_id).eq("typ_analyzy", safe_typ).order("id", desc=True).execute()
+            res = client_db.table("archiv_analyz").select("*").eq("user_id", auth_user_id).eq("typ_analyzy", safe_typ).order("id", desc=True).execute()
             rows = res.data or []
             return [
                 (r.get("id"), r.get("datum"), r.get("nazev_zaznamu"), r.get("zaznam_json"))
@@ -484,17 +503,18 @@ class DatabaseEngine:
         except Exception as e:
             logger.error(f"Chyba při načítání analýz ze Supabase: {e}")
             return []
+
     def delete_tree(self, tree_id: int) -> bool:
         """Smaže strom z databáze Supabase podle jeho ID a ověřeného uživatele."""
         auth_user_id = self.get_authenticated_user_id()
-        client = self.get_user_client()
-        
-        if not client or not auth_user_id:
+        client_db = self.get_user_client()
+
+        if not client_db or not auth_user_id:
             logger.error("Neautorizovaný pokus o smazání stromu.")
             return False
 
         try:
-            client.table("stromy_uzivatele").delete().eq("id", tree_id).eq("user_id", auth_user_id).execute()
+            client_db.table("stromy_uzivatele").delete().eq("id", tree_id).eq("user_id", auth_user_id).execute()
             return True
         except Exception as e:
             logger.error(f"Chyba při mazání stromu ze Supabase: {e}")
@@ -506,9 +526,9 @@ class DatabaseEngine:
         """Trvale uloží inzerát (strom k odběru roubů / poptávka řezu) do sdílené komunitní mapy.
         Vidí ho poté úplně každý návštěvník aplikace, i nepřihlášený."""
         auth_user_id = self.get_authenticated_user_id()
-        client = self.get_user_client()
+        client_db = self.get_user_client()
 
-        if not client or not auth_user_id:
+        if not client_db or not auth_user_id:
             logger.error("Neautorizovaný pokus o přidání inzerátu do komunitní mapy.")
             return False
 
@@ -532,7 +552,7 @@ class DatabaseEngine:
                 "lon": lon_f,
                 "kontakt": _plain(kontakt, 200),
             }
-            client.table("komunitni_mapa").insert(payload).execute()
+            client_db.table("komunitni_mapa").insert(payload).execute()
             return True
         except Exception as e:
             logger.error(f"Chyba při ukládání inzerátu do komunitní mapy: {e}")
@@ -553,14 +573,14 @@ class DatabaseEngine:
     def delete_community_listing(self, listing_id: int) -> bool:
         """Smaže vlastní inzerát z komunitní mapy (jen autor, ověřeno JWT)."""
         auth_user_id = self.get_authenticated_user_id()
-        client = self.get_user_client()
+        client_db = self.get_user_client()
 
-        if not client or not auth_user_id:
+        if not client_db or not auth_user_id:
             logger.error("Neautorizovaný pokus o smazání inzerátu z komunitní mapy.")
             return False
 
         try:
-            client.table("komunitni_mapa").delete().eq("id", listing_id).eq("user_id", auth_user_id).execute()
+            client_db.table("komunitni_mapa").delete().eq("id", listing_id).eq("user_id", auth_user_id).execute()
             return True
         except Exception as e:
             logger.error(f"Chyba při mazání inzerátu z komunitní mapy: {e}")
@@ -664,7 +684,7 @@ def foto_vstup(key: str, popisek: str, max_fotek: int = 6) -> List[Image.Image]:
                 raw = base64.b64decode(data_url.split(",", 1)[-1])
                 img = validate_and_load_image(_BytesUpload(str(polozka.get("name") or f"foto_{idx + 1}.jpg"), raw))
                 if img:
-                    img.thumbnail((1024, 1024))
+                    img.thumbnail((768, 768))
                     obrazky.append(img)
             except Exception as e:
                 logger.error(f"Chyba při zpracování fotografie z mobilu: {e}")
@@ -685,7 +705,7 @@ def foto_vstup(key: str, popisek: str, max_fotek: int = 6) -> List[Image.Image]:
             for i, soubor in enumerate(soubory):
                 img = validate_and_load_image(soubor)
                 if img:
-                    img.thumbnail((1024, 1024))
+                    img.thumbnail((768, 768))
                     obrazky.append(img)
                     with sloupce[i % len(sloupce)]:
                         st.image(img, caption=f"Foto {i + 1}", width="stretch")
@@ -693,36 +713,60 @@ def foto_vstup(key: str, popisek: str, max_fotek: int = 6) -> List[Image.Image]:
     return obrazky[:max_fotek]
 
 
+def images_to_parts(images: List[Image.Image], max_side: int = 768, quality: int = 80) -> list:
+    """Převede obrázky na malé JPEG části pro Gemini. Po thumbnail()/convert() PIL obrázek ztratí
+    formát a SDK by ho mohlo poslat jako velké PNG; takto se vždy odesílá kompaktní JPEG."""
+    parts = []
+    for img in images:
+        try:
+            im = img.copy()
+            im.thumbnail((max_side, max_side))
+            buf = io.BytesIO()
+            im.save(buf, "JPEG", quality=quality)
+            parts.append(types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg"))
+        except Exception as e:
+            logger.error(f"Nepodařilo se převést obrázek na JPEG: {e}")
+    return parts
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _fetch_weather_cached(lat: float, lon: float) -> dict:
+    """Stáhne meteo data z Open-Meteo. Při chybě vyhazuje výjimku (chyba se tak necachuje)."""
+    url = (
+        f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
+        "&current=temperature_2m,relative_humidity_2m,precipitation,weathercode"
+        "&daily=temperature_2m_max,temperature_2m_min,precipitation_sum&timezone=Europe/Prague"
+    )
+    req = urllib.request.Request(url, headers={'User-Agent': 'Fytopom/1.0'})
+    with urllib.request.urlopen(req, timeout=4) as response:
+        return json.loads(response.read().decode())
+
+
 def get_live_weather(lat: float, lon: float) -> dict:
-    """Stáhne aktuální meteo data s opakováním a lokálním fallbackem při výpadku."""
-    url = f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,relative_humidity_2m,precipitation,weathercode&daily=temperature_2m_max,temperature_2m_min,precipitation_sum&timezone=Europe/Prague"
-    
+    """Stáhne aktuální meteo data (cache 10 minut) s opakováním a lokálním fallbackem při výpadku."""
+    lat_r, lon_r = round(float(lat), 3), round(float(lon), 3)
     for attempt in range(3):
         try:
-            req = urllib.request.Request(url, headers={'User-Agent': 'Fytopom/1.0'})
-            with urllib.request.urlopen(req, timeout=4) as response:
-                data = json.loads(response.read().decode())
-                return data
+            return _fetch_weather_cached(lat_r, lon_r)
         except Exception as e:
             logger.warning(f"Pokus o stažení počasí {attempt + 1}/3 selhal: {e}")
             if attempt < 2:
                 time.sleep(1)
-            else:
-                logger.error("Všechny pokusy o stažení počasí selhaly. Používám lokální fallback data.")
-                # Lokální fallback data pro případ úplného výpadku sítě
-                return {
-                    "current": {
-                        "temperature_2m": 12.5,
-                        "relative_humidity_2m": 75,
-                        "precipitation": 0.0,
-                        "weathercode": 2
-                    },
-                    "daily": {
-                        "temperature_2m_min": [4.0, 3.5]
-                    },
-                    "fallback_active": True
-                }
-    return {}
+
+    logger.error("Všechny pokusy o stažení počasí selhaly. Používám lokální fallback data.")
+    # Lokální fallback data pro případ úplného výpadku sítě
+    return {
+        "current": {
+            "temperature_2m": 12.5,
+            "relative_humidity_2m": 75,
+            "precipitation": 0.0,
+            "weathercode": 2
+        },
+        "daily": {
+            "temperature_2m_min": [4.0, 3.5]
+        },
+        "fallback_active": True
+    }
 
 def get_weather_description(code: int) -> str:
     """Převede číselný kód počasí Open-Meteo na srozumitelný český popisek."""
@@ -744,8 +788,10 @@ def get_weather_description(code: int) -> str:
 def get_dejavu_font_path() -> str:
     """
     Zkontroluje dostupnost fontu s českou diakritikou na serveru.
+    Nejlepší je mít DejaVuSans.ttf přímo v repozitáři vedle app.py (pak se nic nestahuje).
     """
     mozne_cesty = [
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "DejaVuSans.ttf"),
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/local/share/fonts/DejaVuSans.ttf",
         "C:\\Windows\\Fonts\\DejaVuSans.ttf",
@@ -761,18 +807,37 @@ def get_dejavu_font_path() -> str:
         try:
             logger.info("Font DejaVuSans.ttf nenalezen na serveru. Stahuji fallback font...")
             url = "https://github.com/dejavu-fonts/dejavu-fonts/raw/master/ttf/DejaVuSans.ttf"
-            urllib.request.urlretrieve(url, local_font)
+            with urllib.request.urlopen(url, timeout=10) as r, open(local_font, "wb") as f:
+                shutil.copyfileobj(r, f)
             logger.info("Font byl úspěšně stažen a připraven.")
         except Exception as e:
             logger.error(f"Chyba při stahování náhradního fontu: {e}")
+            try:
+                if os.path.exists(local_font):
+                    os.remove(local_font)
+            except Exception:
+                pass
             return ""
 
     return local_font
 
-def call_gemini_with_retry(client_obj, model_name, contents, config=None, max_retries=3, delay=2):
+
+# =====================================================================
+# --- 3b. VOLÁNÍ GEMINI API (RYCHLÉ, S TIMEOUTEM A CHYTRÝM RETRY) ---
+# =====================================================================
+
+# Opakují se jen chyby, které dává smysl zopakovat (přetížení, timeout, výpadek sítě).
+_RETRYABLE_MARKERS = ("429", "500", "503", "504", "unavailable", "deadline", "timed out", "timeout", "overloaded")
+
+# Přepínač "thinking": pokud model vypnutí přemýšlení nepodporuje, automaticky se vypne jeho použití.
+_THINKING = {"on": True}
+
+
+def call_gemini_with_retry(client_obj, model_name, contents, config=None, max_retries=3, delay=1.5):
     """
-    Bezpečně zavolá Gemini API s automatickým opakováním (retry) při přetížení (503) 
-    nebo výpadku sítě.
+    Bezpečně zavolá Gemini API s automatickým opakováním pouze u přechodných chyb
+    (přetížení 503, 429, timeout). Chyby typu špatný model nebo špatný požadavek
+    se neopakují, aby uživatel zbytečně nečekal.
     """
     for attempt in range(max_retries):
         try:
@@ -782,26 +847,114 @@ def call_gemini_with_retry(client_obj, model_name, contents, config=None, max_re
                     contents=contents,
                     config=config
                 )
-            else:
-                return client_obj.models.generate_content(
-                    model=model_name,
-                    contents=contents
-                )
+            return client_obj.models.generate_content(
+                model=model_name,
+                contents=contents
+            )
         except Exception as e:
-            logger.warning(f"Pokus {attempt + 1}/{max_retries} selhal: {e}")
-            if attempt < max_retries - 1:
-                time.sleep(delay * (attempt + 1))  # postupné prodloužení pauzy (exponential backoff)
-            else:
-                raise e
+            transient = any(t in str(e).lower() for t in _RETRYABLE_MARKERS)
+            if not transient or attempt == max_retries - 1:
+                raise
+            logger.warning(f"Pokus {attempt + 1}/{max_retries} selhal (přechodná chyba): {e}")
+            time.sleep(delay * (attempt + 1))  # postupné prodloužení pauzy
+
+
+def _thinking_config(level: str = "low"):
+    """Úroveň přemýšlení modelu: víc = pečlivější, ale pomalejší."""
+    if not _THINKING["on"]:
+        return None
+    try:
+        if MODEL_NAME.startswith("gemini-3"):
+            return types.ThinkingConfig(thinking_level=level)
+        return types.ThinkingConfig(thinking_budget=0)
+    except Exception:
+        return None
+
+
+def make_config(schema=None, max_tokens: int = 8192, level: str = "low", timeout_ms: Optional[int] = None) -> types.GenerateContentConfig:
+    """Sestaví konfiguraci generování. Délka výstupu NENÍ omezena na počet vět, jen technickým stropem tokenů."""
+    kwargs: Dict[str, Any] = {
+        "temperature": 0.3,
+        "max_output_tokens": max_tokens,
+    }
+    if schema is not None:
+        kwargs["response_mime_type"] = "application/json"
+        kwargs["response_schema"] = schema
+    tc = _thinking_config(level)
+    if timeout_ms:
+        kwargs["http_options"] = types.HttpOptions(timeout=timeout_ms)
+    if tc is not None:
+        kwargs["thinking_config"] = tc
+    return types.GenerateContentConfig(**kwargs)
+
+
+def generate(contents, schema=None, max_tokens: int = 8192):
+    """Jednotné volání modelu. Pokud model nepodporuje nastavení thinking, zopakuje se bez něj."""
+    if not client:
+        raise RuntimeError("Gemini klient není inicializován.")
+    try:
+        return call_gemini_with_retry(client, MODEL_NAME, contents, make_config(schema, max_tokens))
+    except Exception as e:
+        if _THINKING["on"] and "thinking" in str(e).lower():
+            logger.warning(f"Model nepodporuje nastavení thinking, vypínám ho: {e}")
+            _THINKING["on"] = False
+            return call_gemini_with_retry(client, MODEL_NAME, contents, make_config(schema, max_tokens))
+        raise
+
+
+# Úroveň přemýšlení při určování. Lze změnit proměnnou GEMINI_THINKING (low / medium / high).
+ANALYSIS_THINKING = get_config_value("GEMINI_THINKING") or "medium"
+ANALYSIS_TIMEOUT_MS = 90_000
+
+
+def run_analysis(prompt: str, images, schema, list_key: str) -> dict:
+    """Jedno volání: fotky, rozbor i všechny podrobnosti najednou.
+    Když pokus selže nebo vyprší, zopakuje se jednou v rychlém režimu."""
+    if not client:
+        raise RuntimeError("Gemini klient není inicializován.")
+    contents = [prompt] + images_to_parts(images)
+    posledni_chyba = None
+    for level in (ANALYSIS_THINKING, "low"):
+        t0 = time.time()
+        try:
+            resp = client.models.generate_content(
+                model=MODEL_NAME,
+                contents=contents,
+                config=make_config(schema, 16384, level, ANALYSIS_TIMEOUT_MS),
+            )
+            if not resp.text:
+                raise ValueError("Model nevrátil žádný text.")
+            data = json.loads(clean_json_text(resp.text))
+            if list_key not in data:
+                raise ValueError("Neúplná odpověď modelu.")
+            logger.info(f"Analýza ({level}): {time.time() - t0:.1f}s")
+            return data
+        except Exception as e:
+            posledni_chyba = e
+            logger.warning(f"Analýza ({level}) selhala po {time.time() - t0:.1f}s: {e}")
+    raise posledni_chyba
+
+
+def _uplne_schema(schema, list_key: str, prvni: str):
+    """Vyžádá všechna pole a určí jejich pořadí (nejdřív rozbor, potom závěry)."""
+    polozka = schema.properties[list_key].items
+    pole = list(polozka.properties.keys())
+    pole.sort(key=lambda p: p != prvni)
+    polozka.required = [p for p in pole if p != "zmlazovaci_rez"]
+    polozka.property_ordering = pole
+    schema.property_ordering = list(schema.properties.keys())
+    return schema
+
+
 def vyhodnot_opyleni_sadu(stromy_na_plocha, novy_druh):
     """Zkontroluje, zda má uživatel pro daný druh vhodného opylovače na stejné ploše."""
     samospradne_druhy = ["broskvoň", "meruňka"]
     druhy_v_sadu = []
-    
+
     for s in stromy_na_plocha:
         s_nazev = str(s[1]).lower()
         s_poznamka = str(s[5]) if len(s) > 5 else ""
-        
+
         if "jabloň" in s_nazev or "jabloň" in s_poznamka.lower():
             druhy_v_sadu.append("jabloň")
         elif "hrušeň" in s_nazev or "hrušeň" in s_poznamka.lower():
@@ -812,10 +965,10 @@ def vyhodnot_opyleni_sadu(stromy_na_plocha, novy_druh):
             druhy_v_sadu.append("slivoň")
 
     novy_druh_lower = novy_druh.lower()
-    
+
     if novy_druh_lower in samospradne_druhy:
         return "✅ Tento druh je částečně samosprašný, úrodu získáte i bez dalšího stromu, ale přítomnost druhého zvýší výnos."
-    
+
     shody = druhy_v_sadu.count(novy_druh_lower)
     if shody > 0:
         return f"✅ V této ploše již máte {shody} ks stromů z kategorie '{novy_druh}', což výrazně pomáhá vzájemnému opylení."
@@ -823,24 +976,19 @@ def vyhodnot_opyleni_sadu(stromy_na_plocha, novy_druh):
         return f"⚠️ **Pozor na cizosprašnost.** Na této ploše zatím nemáte žádný jiný strom druhu '{novy_druh}'. Pro zajištění úrody doporučujeme v blízkosti vysadit ještě jednu odrůdu téhož druhu kvetoucí ve stejnou dobu."
 
 
-@st.cache_data
+@st.cache_data(show_spinner=False)
 def ziskat_konkretni_opylovace_ai(druh: str, odruda: str) -> str:
-    """Získá od AI konkrétní vhodné odrůdy jako opylovače plně automaticky."""
-    if not client or not odruda or odruda.lower() == "neznámá" or not odruda.strip():
-        return "Pro určení konkrétních opylovačů vyplňte prosím název odrůdy ve formátu 'Druh - Odrůda'."
-    
+    """Získá od AI konkrétní vhodné odrůdy jako opylovače. Při chybě vyhazuje výjimku (chyba se tak necachuje)."""
     prompt = f"""
 Jsi expert pomolog. Uživatel má v sadu ovocný strom: druh '{druh}', odrůda '{odruda}'.
 Napiš stručně (na 1-2 věty), které 2 až 3 konkrétní jiné odrůdy téhož druhu jsou pro ni nejlepšími vzájemnými opylovači (zohledni dobu kvetení). Piš česky.
 """
-    try:
-        response = client.models.generate_content(
-            model="gemini-3.8-flash",
-            contents=[prompt]
-        )
-        return response.text
-    except Exception:
-        return "Automatické doporučení opylovačů je momentálně nedostupné."
+    resp = generate([prompt], None, max_tokens=1024)
+    if not resp.text:
+        raise ValueError("Prázdná odpověď modelu.")
+    return resp.text
+
+
 # =====================================================================
 # --- 4. CONFIG STRÁNKY A CSS STYLY ---
 # =====================================================================
@@ -1068,13 +1216,15 @@ with st.sidebar:
             st.session_state.user_email = None
             st.session_state.access_token = None
             st.session_state.is_guest = False
+            st.session_state.pop("_uid_cache", None)
+            st.session_state.pop("_db_client_cache", None)
             st.rerun()
 
     st.markdown("---")
     st.markdown("### Info")
     st.markdown(
-        "Aplikace využívá umělou inteligenci, proto může dělat chyby. Výstupy nenahrazují oficiální posudky pomologa či fytopatologa."   "S dotazy či připomínkami nás prosím kontaktujte na email: fytopom.info@gmail.com."
-        
+        "Aplikace využívá umělou inteligenci, proto může dělat chyby. Výstupy nenahrazují oficiální posudky pomologa či fytopatologa. "
+        "S dotazy či připomínkami nás prosím kontaktujte na email: fytopom.info@gmail.com."
     )
 
 
@@ -1260,7 +1410,7 @@ def generate_pdf_pomology(analyza: dict) -> Optional[io.BytesIO]:
 
         pdf = FPDF(orientation="P", unit="mm", format="A4")
         font_path = get_dejavu_font_path()
-        
+
         if font_path and os.path.exists(font_path):
             pdf.add_font("DejaVu", "", font_path)
             pdf.set_font("DejaVu", style="", size=16)
@@ -1361,7 +1511,7 @@ def generate_pdf_pathology(analyza: dict) -> Optional[io.BytesIO]:
 
         pdf = FPDF(orientation="P", unit="mm", format="A4")
         font_path = get_dejavu_font_path()
-        
+
         if font_path and os.path.exists(font_path):
             pdf.add_font("DejaVu", "", font_path)
             pdf.set_font("DejaVu", style="", size=16)
@@ -1440,6 +1590,18 @@ def generate_pdf_pathology(analyza: dict) -> Optional[io.BytesIO]:
         return None
 
 
+def cached_pdf(kind: str, analyza: dict) -> Optional[io.BytesIO]:
+    """Vrátí PDF z cache v session_state. Při překreslení stránky se PDF negeneruje znovu.
+    kind: 'pom' (pomologie) nebo 'fyt' (fytopatologie)."""
+    cache = st.session_state.setdefault("pdf_cache", {})
+    klic = (kind, str(analyza.get("datum")), hash(str(analyza.get("vysledek_raw", ""))))
+    if klic not in cache:
+        buf = generate_pdf_pomology(analyza) if kind == "pom" else generate_pdf_pathology(analyza)
+        cache[klic] = buf.getvalue() if buf else None
+    data = cache[klic]
+    return io.BytesIO(data) if data else None
+
+
 def render_3d_sad_visualization(stromy_data: List[Tuple], plocha_nazev: str, plocha_m2: float):
     """Vygeneruje realistickou interaktivní 3D scénu sadu s listnatými stromy a historií péče."""
     cleaned_data = []
@@ -1483,7 +1645,7 @@ def render_3d_sad_visualization(stromy_data: List[Tuple], plocha_nazev: str, plo
         .replace(">", "\\u003e")
         .replace("&", "\\u0026")
     )
-    
+
     side_len = math.sqrt(plocha_m2) if plocha_m2 > 0 else 50.0
 
     html_code = f"""
@@ -1535,7 +1697,7 @@ def render_3d_sad_visualization(stromy_data: List[Tuple], plocha_nazev: str, plo
             try {{
                 const stromyData = {json_stromy};
                 const container = document.getElementById('canvas-container');
-                
+
                 if (typeof THREE !== 'undefined') {{
                     const scene = new THREE.Scene();
                     scene.background = new THREE.Color(0xb0d2f8);
@@ -1613,7 +1775,7 @@ def render_3d_sad_visualization(stromy_data: List[Tuple], plocha_nazev: str, plo
                     if (stromyData && stromyData.length > 0) {{
                         const refLat = stromyData[0].lat || 49.8175;
                         const refLon = stromyData[0].lon || 15.4730;
-                        
+
                         stromyData.forEach((s) => {{
                             const deltaX = (s.lon - refLon) * 111000 * Math.cos(refLat * Math.PI / 180);
                             const deltaZ = (s.lat - refLat) * 111000;
@@ -1628,7 +1790,7 @@ def render_3d_sad_visualization(stromy_data: List[Tuple], plocha_nazev: str, plo
                         mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
                         raycaster.setFromCamera(mouse, camera);
                         const intersects = raycaster.intersectObjects(interactiveObjects);
-                        
+
                         const infoBox = document.getElementById('info-box');
                         if (intersects.length > 0) {{
                             const data = intersects[0].object.userData;
@@ -1638,7 +1800,7 @@ def render_3d_sad_visualization(stromy_data: List[Tuple], plocha_nazev: str, plo
                             document.getElementById('ib-spon').innerText = data.spon;
                             document.getElementById('ib-datum').innerText = data.datum;
                             document.getElementById('ib-poznamka').innerText = data.poznamka ? "Pozn.: " + data.poznamka : "";
-                                                        
+
                             let histHtml = "";
                             if (data.care_history && data.care_history.length > 0) {{
                                 data.care_history.forEach(h => {{
@@ -1817,11 +1979,11 @@ else:
         horizontal=True,
         label_visibility="collapsed",
     )
-    
+
 # --- TAB 1: URČENÍ ODRŮDY ---
     if "Určení odrůdy" in selected_tab_name:
         st.markdown("###  Odborný průvodce určením odrůdy ")
-                    
+
         st.markdown("---")
 
         valid_images = foto_vstup(
@@ -1931,6 +2093,7 @@ else:
                         if not client:
                             st.error("API klient není inicializován. Zkontrolujte API klíč.")
                         else:
+                            t_start = time.time()
                             txt_lok = (
                                 f"{st.session_state.souradnice_lokality[0]:.4f},"
                                 f" {st.session_state.souradnice_lokality[1]:.4f}"
@@ -1945,6 +2108,14 @@ else:
                                 if valid_images
                                 else "\nUPOZORNĚNÍ: Nejsou k dispozici žádné fotografie. Pravidlo o kontrole snímku se nepoužije. Urči odrůdy výhradně z textového popisu a rozměrů, uveď nižší pravděpodobnosti a výslovně napiš, že chybí vizuální ověření."
                             )
+
+                            kontext_plodu = (
+                                f"Lokalita GPS: {txt_lok}, Nadmořská výška: {nadmorska_vyska}, Věk stromu: {vek_stromu}, "
+                                f"Hmotnost plodu: {hmotnost}g, Rozměry: {vyska}x{sirka}mm, Měsíc sklizně: {vybrany_mesic}.\n"
+                                f"Popis: {safe_poznamka}"
+                            )
+
+                            # FÁZE 1: obecný rozbor + 3 nejpravděpodobnější odrůdy (z fotek a dat)
                             pomolog_prompt = f"""
 Jsi špičkový expert v oboru pomologie a determinace odrůd ovocných stromů. Čerpej VÝHRADNĚ ze standardů ČSOP a ověřených českých pomologických atlasů.
 
@@ -1955,19 +2126,19 @@ KRITICKÁ KONTROLA SNÍMKU:
 Pokud na fotografiích NENÍ ovocný plod (např. obličej, auto, budova), vrať JSON ve tvaru:
 {{"obecny_rozbor": "Error", "odrudy": []}}
 
+ÚKOL:
+1. V obecny_rozbor nejprve podrobně popiš znaky, které na fotografiích skutečně vidíš (tvar, velikost, základní a krycí barva, rzivost, lenticely, kalich, stopka a jejich jamky, řez a jádřinec). Co vidět není, to si nedomýšlej.
+2. Porovnej znaky s podobnými odrůdami a urči 3 nejpravděpodobnější, seřazené od nejpravděpodobnější. Procenta uváděj realisticky.
+3. U každé vyplň všechna pole věcně a konkrétně (podrobně a odborně, bez omezení délky). V odlisovaci_znaky uveď, čím se liší od ostatních dvou a jaká další fotografie by určení potvrdila.
+4. Pole zmlazovaci_rez vyplň jen u starého stromu nebo při neznámém věku.
+Nejistý údaj jako nejistý označ.
+
 DATA OD UŽIVATELE:
-Lokalita GPS: {txt_lok}, Nadmořská výška: {nadmorska_vyska}, Věk stromu: {vek_stromu}, Hmotnost plodu: {hmotnost}g, Rozměry: {vyska}x{sirka}mm, Měsíc sklizně: {vybrany_mesic}.
-Popis: {safe_poznamka}{bez_fotek_pokyn}
+{kontext_plodu}{bez_fotek_pokyn}
 """
-                            response = call_gemini_with_retry(
-                                client,
-                                model_name="gemini-3.8-flash",
-                                contents=[pomolog_prompt] + valid_images,
-                                config=types.GenerateContentConfig(
-                                    response_mime_type="application/json",
-                                    response_schema=POMOLOGY_RESPONSE_SCHEMA
-                                )
-                            )
+
+                            data_ai = run_analysis(pomolog_prompt, valid_images, _uplne_schema(POMOLOGY_RESPONSE_SCHEMA, "odrudy", "nazev"), "odrudy")
+                            vysledek_json = json.dumps(data_ai, ensure_ascii=False)
 
                             datum_teraz = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
 
@@ -1980,13 +2151,13 @@ Popis: {safe_poznamka}{bez_fotek_pokyn}
                                 "hmotnost": hmotnost,
                                 "rozmery": f"{vyska}x{sirka} mm",
                                 "poznamka": safe_poznamka,
-                                "vysledek_raw": response.text,
+                                "vysledek_raw": vysledek_json,
                             }
                             st.session_state.current_analysis = nova_analyza
                             st.session_state.archiv_odrudy.append(nova_analyza)
 
                             if is_user_active and not st.session_state.is_guest:
-                                cisty = clean_json_text(response.text)
+                                cisty = clean_json_text(vysledek_json)
                                 try:
                                     d = json.loads(cisty)
                                     prva_o = (
@@ -2001,9 +2172,10 @@ Popis: {safe_poznamka}{bez_fotek_pokyn}
                                     "pomologie",
                                     datum_teraz,
                                     f"Určení: {prva_o}",
-                                    response.text,
+                                    vysledek_json,
                                 )
 
+                            logger.info(f"Pomologická analýza celkem: {time.time() - t_start:.1f}s")
                             st.success("Analýza byla úspěšně dokončena.")
                             st.rerun()
                 except Exception as e:
@@ -2015,7 +2187,7 @@ Popis: {safe_poznamka}{bez_fotek_pokyn}
                 st.session_state.current_analysis["vysledek_raw"]
             )
             st.markdown("---")
-            pdf_buf = generate_pdf_pomology(st.session_state.current_analysis)
+            pdf_buf = cached_pdf("pom", st.session_state.current_analysis)
             if pdf_buf:
                 render_pdf_open_button(
                     pdf_buf,
@@ -2072,7 +2244,7 @@ Popis: {safe_poznamka}{bez_fotek_pokyn}
                             f" ze dne {SecurityManager.sanitize_input(polozka['datum'])}"
                         ):
                             format_pomology_json(polozka["vysledek_raw"])
-                            pdf_buf = generate_pdf_pomology(polozka)
+                            pdf_buf = cached_pdf("pom", polozka)
                             if pdf_buf:
                                 render_pdf_open_button(
                                     pdf_buf,
@@ -2114,7 +2286,7 @@ Popis: {safe_poznamka}{bez_fotek_pokyn}
                             f" {SecurityManager.sanitize_input(polozka['datum'])}"
                         ):
                             format_pathology_json(polozka["vysledek_raw"])
-                            pdf_buf = generate_pdf_pathology(polozka)
+                            pdf_buf = cached_pdf("fyt", polozka)
                             if pdf_buf:
                                 render_pdf_open_button(
                                     pdf_buf,
@@ -2340,6 +2512,7 @@ Popis: {safe_poznamka}{bez_fotek_pokyn}
                         if not client:
                             st.error("API klient není inicializován. Zkontrolujte API klíč.")
                         else:
+                            t_start = time.time()
                             safe_drevina = SecurityManager.sanitize_input(druh_dreviny) or "Nezadáno"
                             safe_opis = SecurityManager.clean_prompt_text(vlastni_opis_choroby)
 
@@ -2348,6 +2521,14 @@ Popis: {safe_poznamka}{bez_fotek_pokyn}
                                 if valid_choroba_images
                                 else "\nUPOZORNĚNÍ: Nejsou k dispozici žádné fotografie. Pravidlo o kontrole snímku se nepoužije. Vycházej výhradně z textového popisu, uveď nižší pravděpodobnosti a výslovně napiš, že chybí vizuální ověření."
                             )
+
+                            kontext_rostliny = (
+                                f"Druh rostliny: {safe_drevina}, Zasažený orgán: {zasazeny_organ}, "
+                                f"Měsíc pozorování: {mesic_pozorovani}, Míra napadení: {mira_napadeni}.\n"
+                                f"Popis: {safe_opis}"
+                            )
+
+                            # FÁZE 1: souhrnné vyhodnocení + 3 nejpravděpodobnější diagnózy (z fotek a dat)
                             fytopatolog_prompt = f"""
 Jsi expert fytopatolog čerpající ze standardů Rostlinolékařského portálu ÚKZÚZ ČR.
 
@@ -2358,19 +2539,18 @@ KRITICKÁ KONTROLA SNÍMKU:
 Pokud na fotografiích NENÍ rostlina nebo její poškození, vrať JSON ve tvaru:
 {{"souhrne_vyhodnoceni": "Error", "choroby": []}}
 
+ÚKOL:
+1. V souhrne_vyhodnoceni nejprve podrobně popiš příznaky, které na fotografiích skutečně vidíš, a potom zhodnoť míru ohrožení.
+2. Urči 3 nejpravděpodobnější diagnózy (choroby, škůdci i fyziologické poruchy) seřazené od nejpravděpodobnější. Procenta uváděj realisticky.
+3. U každé vyplň všechna pole věcně a konkrétně (podrobně a odborně, bez omezení délky). V priznaky uveď i to, jak ji odlišit od ostatních dvou.
+4. U chemické ochrany uváděj hlavně účinné látky a výslovně doporuč ověřit povolení přípravku v aktuálním Registru přípravků na ochranu rostlin ÚKZÚZ. Názvy přípravků ani dávkování si nevymýšlej.
+
 VSTUPNÍ DATA:
-Druh rostliny: {safe_drevina}, Zasažený orgán: {zasazeny_organ}, Měsíc pozorování: {mesic_pozorovani}, Míra napadení: {mira_napadeni}.
-Popis: {safe_opis}{bez_fotek_pokyn_ch}
+{kontext_rostliny}{bez_fotek_pokyn_ch}
 """
-                            response = call_gemini_with_retry(
-                                client,
-                                model_name="gemini-3.8-flash",
-                                contents=[fytopatolog_prompt] + valid_choroba_images,
-                                config=types.GenerateContentConfig(
-                                    response_mime_type="application/json",
-                                    response_schema=PATHOLOGY_RESPONSE_SCHEMA
-                                )
-                            )
+
+                            data_ai = run_analysis(fytopatolog_prompt, valid_choroba_images, _uplne_schema(PATHOLOGY_RESPONSE_SCHEMA, "choroby", "diagnostika"), "choroby")
+                            vysledek_json = json.dumps(data_ai, ensure_ascii=False)
 
                             datum_teraz = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
 
@@ -2381,13 +2561,13 @@ Popis: {safe_opis}{bez_fotek_pokyn_ch}
                                 "mesic": mesic_pozorovani,
                                 "napadeni": mira_napadeni,
                                 "poznamka": safe_opis,
-                                "vysledek_raw": response.text,
+                                "vysledek_raw": vysledek_json,
                             }
                             st.session_state.diagnostika_choroby = nova_choroba_analyza
                             st.session_state.archiv_choroby.append(nova_choroba_analyza)
 
                             if is_user_active and not st.session_state.is_guest:
-                                cisty = clean_json_text(response.text)
+                                cisty = clean_json_text(vysledek_json)
                                 try:
                                     d = json.loads(cisty)
                                     prv_ch = (
@@ -2402,9 +2582,10 @@ Popis: {safe_opis}{bez_fotek_pokyn_ch}
                                     "fytopatologie",
                                     datum_teraz,
                                     f"Diagnóza: {safe_drevina} - {prv_ch}",
-                                    response.text,
+                                    vysledek_json,
                                 )
 
+                            logger.info(f"Fytopatologická analýza celkem: {time.time() - t_start:.1f}s")
                             st.success("Fytopatologická diagnostika byla úspěšně dokončena.")
                             st.rerun()
                 except Exception as e:
@@ -2416,7 +2597,7 @@ Popis: {safe_opis}{bez_fotek_pokyn_ch}
                 st.session_state.diagnostika_choroby["vysledek_raw"]
             )
             st.markdown("---")
-            pdf_ch_buf = generate_pdf_pathology(st.session_state.diagnostika_choroby)
+            pdf_ch_buf = cached_pdf("fyt", st.session_state.diagnostika_choroby)
             if pdf_ch_buf:
                 render_pdf_open_button(
                     pdf_ch_buf,
@@ -2437,6 +2618,9 @@ Popis: {safe_opis}{bez_fotek_pokyn_ch}
                 f"### Váš osobní deník, správa ploch, historie péče a 3D sad"
                 f" ({SecurityManager.sanitize_input(display_name)})"
             )
+
+            # Stromy se načítají z databáze JEDNOU na začátku a používají se v celé záložce.
+            vsechny_stromy = db_engine.load_trees()
 
             if "plochy_sadu" not in st.session_state:
                 st.session_state["plochy_sadu"] = {"Hlavní sad": 1000.0}
@@ -2474,8 +2658,7 @@ Popis: {safe_opis}{bez_fotek_pokyn_ch}
                     else:
                         if st.button("⚠️ Potvrdit smazání celého sadu", type="secondary"):
                             # 1. Smazat stromy patřící do této plochy z databáze Supabase
-                            moje_stromy_k_smazani = db_engine.load_trees()
-                            for s in moje_stromy_k_smazani:
+                            for s in vsechny_stromy:
                                 s_id, s_poz = s[0], s[5]
                                 if s_poz and ("{" in s_poz):
                                     try:
@@ -2485,10 +2668,10 @@ Popis: {safe_opis}{bez_fotek_pokyn_ch}
                                             db_engine.delete_tree(s_id)
                                     except Exception:
                                         pass
-                            
+
                             # 2. Odstranit plochu ze session_state
                             del st.session_state["plochy_sadu"][zvolena_plocha]
-                            
+
                             # 3. Přepnout aktivní plochu na jinou zbývající
                             st.session_state["aktivni_plocha"] = list(st.session_state["plochy_sadu"].keys())[0]
                             st.success(f"Sad '{zvolena_plocha}' a všechny jeho stromy byly smazány.")
@@ -2496,10 +2679,9 @@ Popis: {safe_opis}{bez_fotek_pokyn_ch}
 
             st.info(f"Aktivní plocha: **{zvolena_plocha}** ({aktualni_m2:,.0f} m²)")
 
-            moje_stromy_progn = db_engine.load_trees()
             stromy_na_ploše_count = 0
             odhad_celkem_kg = 0.0
-            for s in moje_stromy_progn:
+            for s in vsechny_stromy:
                 try:
                     p_z = str(s[5])
                     if p_z.startswith("{"):
@@ -2559,8 +2741,7 @@ Popis: {safe_opis}{bez_fotek_pokyn_ch}
                     s_datum_text = st.text_input("Rok / datum výsadby:", placeholder="2022")
                     st.info(f"GPS: {vybrana_lat:.4f}, {vybrana_lon:.4f}")
                         # --- AUTOMATICKÝ OPYLOVACÍ RÁDCE ---
-                    aktualni_stromy_db = db_engine.load_trees()
-                    opylovaci_hlaska = vyhodnot_opyleni_sadu(aktualni_stromy_db, s_druh)
+                    opylovaci_hlaska = vyhodnot_opyleni_sadu(vsechny_stromy, s_druh)
                     st.info(f"🐝 **Opylovací poradce pro vybraný druh ({s_druh}):**\n\n{opylovaci_hlaska}")
                     # -------------------------------------
                 odhad_vysky = 3.5
@@ -2613,7 +2794,7 @@ Popis: {safe_opis}{bez_fotek_pokyn_ch}
             st.markdown("---")
             st.markdown(f"#### Správa stromů, historie péče a 3D vizualizace: {zvolena_plocha}")
 
-            moje_stromy = db_engine.load_trees()
+            moje_stromy = vsechny_stromy
 
             denik_tab1, denik_tab2, denik_tab3, denik_tab4 = st.tabs([
                 "📋 Seznam stromů a Deník péče",
@@ -2633,7 +2814,7 @@ Popis: {safe_opis}{bez_fotek_pokyn_ch}
                         p_spon = "4 x 2 m"
                         p_real_poz = s_poz
                         p_history = []
-                        
+
                         if s_poz and ("{" in s_poz):
                             try:
                                 # Ošetření proti HTML entitám (&quot; -> ")
@@ -2656,20 +2837,30 @@ Popis: {safe_opis}{bez_fotek_pokyn_ch}
                                         st.write(f"**Plocha:** {p_plot} | **GPS:** {s_lt:.4f}, {s_ln:.5f}")
                                         st.write(f"**Odhad výšky:** {p_vyska} m | **Spon:** {p_spon}")
                                         st.write(f"**Poznámka:** {SecurityManager.sanitize_input(str(p_real_poz or 'Bez poznámky'))}")
-                                        
-                                        # --- AUTOMATICKÝ AI OPYLOVACÍ RÁDCE ---
+
+                                        # --- AI OPYLOVACÍ RÁDCE (jen na kliknutí, aby se nevolala AI pro každý strom při každém překreslení) ---
                                         zaznam_druh = (
-                                            "Jabloň" if "jabloň" in s_odr.lower() 
+                                            "Jabloň" if "jabloň" in s_odr.lower()
                                             else ("Hrušeň" if "hrušeň" in s_odr.lower() else "Ovocný strom")
                                         )
                                         zaznam_odruda = s_odr
-                    
-                                        with st.spinner(" AI vyhledává optimální opylovače..."):
-                                            automaticke_tipy = ziskat_konkretni_opylovace_ai(zaznam_druh, zaznam_odruda)
-                    
-                                        st.info(f"**Automatický AI opylovací poradce:**\n\n{automaticke_tipy}")
+                                        opyl_key = f"opyl_{s_id}"
+
+                                        if st.button("🐝 Zobrazit AI opylovače", key=f"btn_{opyl_key}"):
+                                            if not zaznam_odruda or not str(zaznam_odruda).strip() or str(zaznam_odruda).lower() == "neznámá":
+                                                st.session_state[opyl_key] = "Pro určení konkrétních opylovačů vyplňte prosím název odrůdy ve formátu 'Druh - Odrůda'."
+                                            else:
+                                                try:
+                                                    with st.spinner("AI vyhledává optimální opylovače..."):
+                                                        st.session_state[opyl_key] = ziskat_konkretni_opylovace_ai(zaznam_druh, zaznam_odruda)
+                                                except Exception as ex_opyl:
+                                                    logger.error(f"Chyba při získávání opylovačů: {ex_opyl}")
+                                                    st.session_state[opyl_key] = "Automatické doporučení opylovačů je momentálně nedostupné."
+
+                                        if st.session_state.get(opyl_key):
+                                            st.info(f"**Automatický AI opylovací poradce:**\n\n{st.session_state[opyl_key]}")
                                         # --------------------------------------
-    
+
                                     st.markdown("##### Historie zásahů a péče:")
                                     if p_history:
                                         for h in p_history:
@@ -2709,7 +2900,7 @@ Popis: {safe_opis}{bez_fotek_pokyn_ch}
             with denik_tab3:
                 st.markdown("#### 📥 Export dat o stromech pro offline použití")
                 st.write("Stáhněte si kompletní seznam stromů aktivní plochy do CSV souboru pro tisk nebo použití v terénu.")
-                
+
                 export_rows = []
                 for s in moje_stromy:
                     s_id, s_naz, s_odr, s_lt, s_ln, s_poz, s_dat = s
@@ -2726,7 +2917,7 @@ Popis: {safe_opis}{bez_fotek_pokyn_ch}
                             p_real_poz = parsed.get("note", "")
                         except Exception:
                             pass
-                    
+
                     if p_plot == zvolena_plocha:
                         export_rows.append({
                             "ID": s_id,
@@ -2740,7 +2931,7 @@ Popis: {safe_opis}{bez_fotek_pokyn_ch}
                             "Datum výsadby": s_dat,
                             "Poznámka": p_real_poz
                         })
-                
+
                 if export_rows:
                     df_export = pd.DataFrame(export_rows)
                     csv_data = df_export.to_csv(index=False).encode("utf-8")
@@ -2754,7 +2945,7 @@ Popis: {safe_opis}{bez_fotek_pokyn_ch}
                     st.dataframe(df_export, width="stretch")
                 else:
                     st.info("Na této ploše nejsou žádné stromy k exportu.")
-                    
+
             with denik_tab4:
                 st.markdown("#### Profesionální kalkulátor výsadby")
                 st.write("Nástroj určený pro ovocnáře, projektanty a pomology ke kalkulaci sponu, hustoty výsadby, spotřeby materiálu a investic.")
@@ -2806,7 +2997,7 @@ Popis: {safe_opis}{bez_fotek_pokyn_ch}
             - **Spon:** {meziradek_m} m × {vstromech_m} m | **Orientace:** {orientace_radku}
             - **Systém:** {druh_vysadba} na podnoži (*{podnoz_typ}*), tvar: *{tvar_koruny}*.
             - **Infrastruktura:** Závlaha: {'Ano' if zavlaha else 'Ne'}, Opora/Kůly: {'Ano' if opora else 'Ne'}, Ochrana: {'Ano' if ochrana_smer else 'Ne'}.
-          """)        
+          """)
     # --- TAB 6: SEZÓNNÍ PŘIPOMÍNKY & ŽIVÝ METEO HLÍDAČ ---
     elif "Sezónní připomínky" in selected_tab_name:
         if st.session_state.is_guest or not is_user_active:
@@ -2845,7 +3036,7 @@ Popis: {safe_opis}{bez_fotek_pokyn_ch}
             ).add_to(m_meteo)
 
             map_meteo_click = st_folium(m_meteo, width="100%", height=300, key="mapa_meteo_picker_tab6")
-            
+
             if map_meteo_click and map_meteo_click.get("last_clicked"):
                 clicked_coords = (
                     map_meteo_click["last_clicked"]["lat"],
@@ -2861,19 +3052,19 @@ Popis: {safe_opis}{bez_fotek_pokyn_ch}
 
             st.info(f" Aktuálně vybraná GPS poloha sadu: **{lat_m:.4f}, {lon_m:.4f}**")
 
-            # Stažení živých dat z Open-Meteo pro vybrané souřadnice
+            # Stažení živých dat z Open-Meteo pro vybrané souřadnice (cache 10 minut)
             meteo_data = get_live_weather(lat_m, lon_m)
-            
+
             if meteo_data and "current" in meteo_data:
                 curr = meteo_data["current"]
                 daily = meteo_data.get("daily", {})
-                
+
                 teplota_ted = curr.get("temperature_2m", "N/A")
                 vlhkost_ted = curr.get("relative_humidity_2m", "N/A")
                 srazky_ted = curr.get("precipitation", 0.0)
                 weather_code = curr.get("weathercode", 0)
                 stav_oblohy = get_weather_description(weather_code)
-                
+
                 min_teploty = daily.get("temperature_2m_min", [0])
                 min_zitra = min_teploty[1] if len(min_teploty) > 1 else min_teploty[0]
 
@@ -2909,12 +3100,8 @@ POSKYTNI STRUKTUROVANOU ZPRÁVU (přehledně pomocí Markdownu) obsahující tyt
 3. **🦠 Chorobný tlak a ochrana:** Jaké specifické choroby (např. strupovitost, monilióza, kadeřavost, rzivost atd. dle vybraného druhu {vybrany_ovocny_druh}) podporuje aktuální vlhkost, teplota a ráz počasí v regionu a jaký postřik či zásah je nutné zvážit?
 """
                             try:
-                                resp_ai = call_gemini_with_retry(
-                                    client,
-                                    model_name="gemini-3.8-flash",
-                                    contents=[prompt_meteo]
-                                )
-                                
+                                resp_ai = generate([prompt_meteo], None, max_tokens=8192)
+
                                 st.markdown("### Odborné vyhodnocení AI asistenta pro váš sad:")
                                 st.success(resp_ai.text)
                             except Exception as e:
